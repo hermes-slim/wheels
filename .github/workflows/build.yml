@@ -61,7 +61,7 @@ jobs:
           "$RANLIB_DARWIN" "$RUNNER_TEMP/ossl/lib/libcrypto.a" "$RUNNER_TEMP/ossl/lib/libssl.a"
       - name: Cross-build wheel with maturin and soldr cargo
         run: |
-          python -m pip install -q --upgrade pip maturin
+          python -m pip install -q --upgrade pip maturin cffi setuptools
           mkdir -p "$RUNNER_TEMP/src" "$RUNNER_TEMP/shims" dist
           python -m pip download --no-deps --no-binary :all: -d "$RUNNER_TEMP/src" "cryptography==${CRYPTOGRAPHY_VERSION}"
           tar xzf "$RUNNER_TEMP/src"/cryptography-*.tar.gz -C "$RUNNER_TEMP/src"
