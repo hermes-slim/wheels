@@ -16,9 +16,9 @@ permissions:
 
 jobs:
   cryptography-macos-x64:
-    # cryptography 50.x ships no macOS x86_64 wheel, so Intel Macs build it
-    # from source (needs Rust + OpenSSL headers) and the stock install fails.
-    runs-on: macos-15-intel
+    # cryptography 50.x ships no macOS x86_64 wheel; cross-build it on Linux with soldr
+    # (static OpenSSL 3.5 + Apple SDK + maturin) and verify on an Intel Mac below.
+    runs-on: ubuntu-latest
     env:
       CRYPTOGRAPHY_VERSION: "50.0.2"
       OPENSSL_VERSION: "3.5.9"
@@ -28,28 +28,90 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.14"
-      - name: Build static OpenSSL
+      - name: Test Mach-O wheel verifier
+        run: python -m unittest discover -s tests -v
+      - uses: forge-ci/setup-soldr@271d19234f51ed1a908ee6ecdd721a75dff1dbb6 # v0
+        env:
+          SOLDR_GITHUB_TOKEN: ${{ github.token }}
+      - name: Provision soldr darwin toolchain and Rust target
+        run: |
+          # Provision both darwin targets so universal libclang_rt.osx.a is unpacked too.
+          soldr cc --target aarch64-apple-darwin --print-cc >/dev/null
+          cc_darwin="$(soldr cc --target x86_64-apple-darwin --print-cc)"
+          ar_darwin="$(soldr cc --target x86_64-apple-darwin --print-ar)"
+          ld_darwin="$(soldr cc --target x86_64-apple-darwin --print-linker)"
+          sdk_darwin="$(soldr cc --target x86_64-apple-darwin --print-sysroot)"
+          rt_lib="$(find "${SOLDR_HOME:-$HOME/.soldr}" -name 'libclang_rt.osx.a' 2>/dev/null | head -n 1)"
+          test -n "$rt_lib" || { echo "::error::libclang_rt.osx.a not found under soldr home"; exit 1; }
+          rt_dir="$(dirname "$rt_lib")"
+          ranlib_darwin="$(dirname "$ar_darwin")/llvm-ranlib"
+          tc="$(soldr rustup show active-toolchain | awk '{print $1}')"
+          rustup target add --toolchain "$tc" x86_64-apple-darwin || soldr rustup target add x86_64-apple-darwin
+          {
+            echo "CC_DARWIN=$cc_darwin"
+            echo "AR_DARWIN=$ar_darwin"
+            echo "RANLIB_DARWIN=$ranlib_darwin"
+            echo "LD_DARWIN=$ld_darwin"
+            echo "SDK_DARWIN=$sdk_darwin"
+            echo "RT_DIR=$rt_dir"
+          } >> "$GITHUB_ENV"
+      - name: Cross-build static OpenSSL
         run: |
           curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
           tar xzf openssl.tar.gz
           cd "openssl-${OPENSSL_VERSION}"
-          ./Configure darwin64-x86_64-cc no-shared no-tests no-docs --prefix="$RUNNER_TEMP/ossl" --libdir=lib
-          make -j"$(sysctl -n hw.ncpu)" >/dev/null
-          make install_sw >/dev/null
-      - name: Build wheel
+          CC="$CC_DARWIN" AR="$AR_DARWIN" RANLIB="$RANLIB_DARWIN" \
+            ./Configure darwin64-x86_64-cc no-shared no-tests no-docs --prefix="$RUNNER_TEMP/ossl" --libdir=lib
+          make -j"$(nproc)" build_libs >/dev/null
+          make install_dev >/dev/null
+          "$RANLIB_DARWIN" "$RUNNER_TEMP/ossl/lib/libcrypto.a" "$RUNNER_TEMP/ossl/lib/libssl.a"
+      - name: Cross-build wheel with maturin and soldr cargo
         run: |
-          python -m pip install -q --upgrade pip delocate
-          OPENSSL_DIR="$RUNNER_TEMP/ossl" OPENSSL_STATIC=1 \
-            python -m pip wheel --no-deps --no-binary cryptography -w dist "cryptography==${CRYPTOGRAPHY_VERSION}"
-          ls -l dist
-      - name: Verify wheel is self-contained
+          python -m pip install -q --upgrade pip maturin
+          mkdir -p "$RUNNER_TEMP/src" "$RUNNER_TEMP/shims" dist
+          python -m pip download --no-deps --no-binary :all: -d "$RUNNER_TEMP/src" "cryptography==${CRYPTOGRAPHY_VERSION}"
+          tar xzf "$RUNNER_TEMP/src"/cryptography-*.tar.gz -C "$RUNNER_TEMP/src"
+          printf '#!/bin/sh\nexec soldr cargo "$@"\n' > "$RUNNER_TEMP/shims/cargo"
+          chmod +x "$RUNNER_TEMP/shims/cargo"
+          cd "$RUNNER_TEMP/src/cryptography-${CRYPTOGRAPHY_VERSION}"
+          PATH="$RUNNER_TEMP/shims:$PATH" \
+            SDKROOT="$SDK_DARWIN" \
+            OPENSSL_DIR="$RUNNER_TEMP/ossl" \
+            OPENSSL_STATIC=1 \
+            CC_x86_64_apple_darwin="$CC_DARWIN" \
+            AR_x86_64_apple_darwin="$AR_DARWIN" \
+            CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$LD_DARWIN" \
+            CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-L native=$RT_DIR" \
+            maturin build --release --target x86_64-apple-darwin -i python3.14 --compatibility off -o "$GITHUB_WORKSPACE/dist"
+          ls -l "$GITHUB_WORKSPACE/dist"
+      - name: Verify Mach-O minos and linked dylibs on Linux
         run: |
-          delocate-listdeps --all dist/cryptography-*.whl | tee deps.txt
-          if grep -E "ssl|crypto" deps.txt | grep -v "^/usr/lib\|^/System"; then
-            echo "wheel links a non-system OpenSSL"; exit 1
-          fi
-          python -m pip install cffi && python -m pip install --force-reinstall --no-deps dist/cryptography-*.whl
-          python -c "from cryptography.hazmat.backends.openssl import backend; from cryptography.fernet import Fernet; Fernet(Fernet.generate_key()); print(backend.openssl_version_text())"
+          for whl in dist/cryptography-*.whl; do
+            python scripts/check_macos_wheel.py "$whl" --arch x86_64 --minos "$MACOSX_DEPLOYMENT_TARGET"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cryptography-macos-x64
+          path: dist/cryptography-*.whl
+          retention-days: 3
+
+  verify-cryptography-macos-x64:
+    needs: cryptography-macos-x64
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          name: cryptography-macos-x64
+          path: dist
+      - name: Verify wheel imports and runs on Intel macOS
+        run: |
+          python -m pip install -q --upgrade pip cffi
+          python -m pip install --force-reinstall --no-deps dist/cryptography-*.whl
+          python -c "from cryptography.hazmat.backends.openssl import backend; from cryptography.fernet import Fernet; token = Fernet(Fernet.generate_key()).encrypt(b'ok'); assert token; print(backend.openssl_version_text())"
       - name: Publish to the `latest` release
         if: github.ref == 'refs/heads/main'
         env:
