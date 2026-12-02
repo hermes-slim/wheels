@@ -35,15 +35,10 @@ jobs:
           SOLDR_GITHUB_TOKEN: ${{ github.token }}
       - name: Provision soldr darwin toolchain and Rust target
         run: |
-          # Provision both darwin targets so universal libclang_rt.osx.a is unpacked too.
-          soldr cc --target aarch64-apple-darwin --print-cc >/dev/null
           cc_darwin="$(soldr cc --target x86_64-apple-darwin --print-cc)"
           ar_darwin="$(soldr cc --target x86_64-apple-darwin --print-ar)"
           ld_darwin="$(soldr cc --target x86_64-apple-darwin --print-linker)"
           sdk_darwin="$(soldr cc --target x86_64-apple-darwin --print-sysroot)"
-          rt_lib="$(find "${SOLDR_HOME:-$HOME/.soldr}" -name 'libclang_rt.osx.a' 2>/dev/null | head -n 1)"
-          test -n "$rt_lib" || { echo "::error::libclang_rt.osx.a not found under soldr home"; exit 1; }
-          rt_dir="$(dirname "$rt_lib")"
           ranlib_darwin="$(dirname "$ar_darwin")/llvm-ranlib"
           tc="$(soldr rustup show active-toolchain | awk '{print $1}')"
           rustup target add --toolchain "$tc" x86_64-apple-darwin || soldr rustup target add x86_64-apple-darwin
@@ -53,7 +48,6 @@ jobs:
             echo "RANLIB_DARWIN=$ranlib_darwin"
             echo "LD_DARWIN=$ld_darwin"
             echo "SDK_DARWIN=$sdk_darwin"
-            echo "RT_DIR=$rt_dir"
           } >> "$GITHUB_ENV"
       - name: Cross-build static OpenSSL
         run: |
@@ -72,7 +66,10 @@ jobs:
           python -m pip download --no-deps --no-binary :all: -d "$RUNNER_TEMP/src" "cryptography==${CRYPTOGRAPHY_VERSION}"
           tar xzf "$RUNNER_TEMP/src"/cryptography-*.tar.gz -C "$RUNNER_TEMP/src"
           printf '#!/bin/sh\nexec soldr cargo "$@"\n' > "$RUNNER_TEMP/shims/cargo"
-          chmod +x "$RUNNER_TEMP/shims/cargo"
+          # Mask host Linux clang so cryptography-cffi's legacy macOS 10.11
+          # `clang --print-search-dirs` probe does not emit Linux paths for -lclang_rt.osx.
+          printf '#!/bin/sh\nexit 1\n' > "$RUNNER_TEMP/shims/clang"
+          chmod +x "$RUNNER_TEMP/shims/cargo" "$RUNNER_TEMP/shims/clang"
           cd "$RUNNER_TEMP/src/cryptography-${CRYPTOGRAPHY_VERSION}"
           PATH="$RUNNER_TEMP/shims:$PATH" \
             SDKROOT="$SDK_DARWIN" \
@@ -81,7 +78,6 @@ jobs:
             CC_x86_64_apple_darwin="$CC_DARWIN" \
             AR_x86_64_apple_darwin="$AR_DARWIN" \
             CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER="$LD_DARWIN" \
-            CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS="-L native=$RT_DIR" \
             maturin build --release --target x86_64-apple-darwin -i python3.14 --compatibility off -o "$GITHUB_WORKSPACE/dist"
           ls -l "$GITHUB_WORKSPACE/dist"
       - name: Verify Mach-O minos and linked dylibs on Linux
