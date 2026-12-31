@@ -107,6 +107,7 @@ jobs:
         run: |
           python -m pip install -q --upgrade pip cffi
           python -m pip install --force-reinstall --no-deps dist/cryptography-*.whl
+          python -W error -c "from cryptography.hazmat.bindings._rust import openssl; assert openssl._legacy_provider_loaded"
           python -c "from cryptography.hazmat.backends.openssl import backend; from cryptography.fernet import Fernet; token = Fernet(Fernet.generate_key()).encrypt(b'ok'); assert token; print(backend.openssl_version_text())"
       - name: Publish to the `latest` release
         if: github.ref == 'refs/heads/main'
