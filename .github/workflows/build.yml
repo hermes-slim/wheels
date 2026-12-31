@@ -54,8 +54,11 @@ jobs:
           curl -fsSL -o openssl.tar.gz "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
           tar xzf openssl.tar.gz
           cd "openssl-${OPENSSL_VERSION}"
+          # no-module compiles the legacy provider into libcrypto. As a module it is looked up in
+          # this runner's build prefix, which no user has, so importing cryptography warns
+          # "OpenSSL 3's legacy provider failed to load" (talos-hq/hermes-slim#367).
           CC="$CC_DARWIN" AR="$AR_DARWIN" RANLIB="$RANLIB_DARWIN" \
-            ./Configure darwin64-x86_64-cc no-shared no-tests no-docs --prefix="$RUNNER_TEMP/ossl" --libdir=lib
+            ./Configure darwin64-x86_64-cc no-shared no-module no-tests no-docs --prefix="$RUNNER_TEMP/ossl" --libdir=lib
           make -j"$(nproc)" build_libs >/dev/null
           make install_dev >/dev/null
           "$RANLIB_DARWIN" "$RUNNER_TEMP/ossl/lib/libcrypto.a" "$RUNNER_TEMP/ossl/lib/libssl.a"
